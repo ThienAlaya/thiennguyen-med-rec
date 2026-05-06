@@ -1,0 +1,73 @@
+# Publishes the prototype to GitHub Pages on your own repo (no AlayaCare org push needed).
+#
+# Required repository secrets (Settings → Secrets and variables → Actions):
+#   CODEARTIFACT_AWS_ACCESS_KEY_ID
+#   CODEARTIFACT_AWS_SECRET_ACCESS_KEY
+# If you use STS session keys locally, add CODEARTIFACT_AWS_SESSION_TOKEN and
+# add aws-session-token to the configure-aws-credentials step below.
+#
+# IAM: allow codeartifact:GetAuthorizationToken on domain alayacare and
+# codeartifact:ReadFromRepository on repository alaya-npm (same as local dev).
+name: Deploy prototype to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+      - 'cursor/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      VITE_BASE: /${{ github.event.repository.name }}/
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Configure AWS credentials (CodeArtifact)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.CODEARTIFACT_AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.CODEARTIFACT_AWS_SECRET_ACCESS_KEY }}
+          aws-region: us-east-1
+
+      - name: Authenticate npm to CodeArtifact
+        run: |
+          aws codeartifact login --tool npm \
+            --repository alaya-npm \
+            --domain alayacare \
+            --domain-owner 406883902139 \
+            --namespace @alayacare
+
+      - run: npm ci
+
+      - run: npm run build-only
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
