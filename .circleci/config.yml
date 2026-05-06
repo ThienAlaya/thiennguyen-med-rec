@@ -1,0 +1,111 @@
+version: 2.1
+
+orbs:
+  cicd: alayacare/cicd@1.92.1
+  aws-cli: circleci/aws-cli@4.1
+
+jobs:
+  deploy-preview:
+    docker:
+      - image: cimg/node:22.12
+    steps:
+      - checkout
+
+      - run:
+          name: Scan for secrets
+          command: |
+            GITLEAKS_VERSION="8.21.2"
+            curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" \
+              | tar xz -C /tmp
+            /tmp/gitleaks dir . --exit-code 1 --redact \
+              --report-format json --report-path /tmp/gitleaks-report.json || {
+              echo "Secrets detected -- deploy aborted. Findings:"
+              jq -r '.[] | "\(.File):\(.StartLine) - \(.Description) [\(.RuleID)]"' /tmp/gitleaks-report.json
+              exit 1
+            }
+
+      - cicd/generate-codeartifact-token
+      - aws-cli/setup
+
+      - cicd/install-npm-packages:
+          set-alayacare-npm-registry: true
+
+      - cicd/slugify-branch
+
+      - run:
+          name: Build prototype
+          command:
+            VITE_BASE="/${GIT_BRANCH_SLUG}/" npm run build-only
+
+      - cicd/get-github-token
+
+      - run:
+          name: Deploy to gh-pages
+          command: |
+            DIST_DIR="${PWD}/dist"
+            GENERATE_INDEX="${PWD}/scripts/generate-index.sh"
+
+            git config user.email "ci@alayacare.com"
+            git config user.name "CircleCI"
+            git remote set-url origin \
+              "https://x-access-token:${GITHUB_TOKEN}@github.com/${CIRCLE_PROJECT_USERNAME}/${CIRCLE_PROJECT_REPONAME}.git"
+            git fetch origin gh-pages
+            git worktree add /tmp/gh-pages origin/gh-pages
+            cd /tmp/gh-pages
+
+            for attempt in 1 2 3; do
+              if [ "$attempt" -gt 1 ]; then
+                echo "Push failed (attempt $((attempt - 1))/3), fetching latest and retrying..."
+                sleep $((attempt * 2))
+                git fetch origin gh-pages
+                git reset --hard origin/gh-pages
+              fi
+
+              mkdir -p "${GIT_BRANCH_SLUG}"
+              rm -rf "${GIT_BRANCH_SLUG:?}/"*
+              cp -r "${DIST_DIR}/"* "${GIT_BRANCH_SLUG}/"
+              touch .nojekyll
+              bash "${GENERATE_INDEX}"
+
+              git add .
+              git commit -m "deploy: ${GIT_BRANCH_SLUG}" --allow-empty --no-verify
+
+              if git push origin HEAD:gh-pages; then
+                echo "Deploy successful."
+                break
+              fi
+
+              if [ "$attempt" -eq 3 ]; then
+                echo "All 3 push attempts failed — aborting deploy."
+                exit 1
+              fi
+            done
+
+      - run:
+          name: Write preview comment
+          command: |
+            URL="https://alayacare.github.io/${CIRCLE_PROJECT_REPONAME}/${GIT_BRANCH_SLUG}/"
+            INDEX_URL="https://alayacare.github.io/${CIRCLE_PROJECT_REPONAME}/"
+            {
+              echo "## Prototype Preview"
+              echo ""
+              echo "Deployed to: ${URL}"
+              echo ""
+              echo "[All prototypes](${INDEX_URL})"
+              echo ""
+              echo "> Page may take 1-2 minutes to go live after this comment appears."
+            } > /tmp/preview-comment.md
+
+      - cicd/post-pr-comment:
+          comment-file: /tmp/preview-comment.md
+
+workflows:
+  prototype-preview:
+    jobs:
+      - deploy-preview:
+          context:
+            - aws-ecr
+            - github-app
+          filters:
+            branches:
+              only: /cursor\/.*/
